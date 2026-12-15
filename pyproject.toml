@@ -23,4 +23,4 @@ dependencies = [
 worldmodel = ["torch>=2.6,<3", "huggingface_hub>=0.26", "matplotlib>=3.9,<4"]
 
 [tool.setuptools.packages.find]
-include = ["assignment*", "cube_pick*"]
+include = ["assignment*", "cube_pick*", "wmplan*"]

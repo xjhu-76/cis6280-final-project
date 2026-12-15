@@ -70,6 +70,21 @@ class LatentPolicyAgent:
         return self.queue.pop(0)
 
 
+def _aim_planner():
+    """The project's planner class (wmplan.aim.AimPlanner). The package wmplan lies next to `assignment` in the
+    repository. If Python was started in another directory and wmplan is not installed, the repository root is put
+    on the module path first, so that the agent works from wherever the evaluator is run."""
+    try:
+        from wmplan.aim import AimPlanner
+    except ModuleNotFoundError as error:
+        if error.name != 'wmplan':
+            raise
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+        from wmplan.aim import AimPlanner
+    return AimPlanner
+
+
 class GoalPlanningAgent(LatentPolicyAgent):
     """Test-time planner that scores candidate policy chunks with the latent world model.
 
@@ -85,14 +100,46 @@ class GoalPlanningAgent(LatentPolicyAgent):
     Goals are an ordered subgoal sequence; the index advances monotonically
     while ||z - g_m||_2^2 < tau * ||g_m - g_{m-1}||_2^2, with g_{-1} the latent of init_frame.
     Call reset(goal_frames, init_frame, seed) per episode and step(frame) every STRIDE steps.
+
+    Project addition (CIS 6280 planning track). Any keyword argument that is not one of BASELINE_KWARGS is an
+    option of wmplan.aim.AimPlanner (wmplan.batched.BatchedPlanner plus the aim correction; see their
+    docstrings), e.g. stall_after=32, stall_cost='far', select='coherent', top=4, aim_grasp='see', or
+    preset=<name> for a named set of them (wmplan.aim.PRESETS). With such
+    options this agent hands every frame to that planner, which uses the same frozen encoder, world model and
+    policy. Its actions are plans sampled from the policy and chosen with the world model; depending on the options
+    the planner also shifts the wrist path of such a plan and executes hand-written moves of its own (each option
+    is described in the docstring of wmplan.aim.AimPlanner). When no such option is given, the options in FINAL
+    are used (the project's final configuration; with FINAL = None it would be the course baseline). preset='baseline'
+    asks for the course baseline by name: everything below, unchanged.
     """
+    BASELINE_KWARGS = ('generate', 'execute', 'n_steps', 'lag', 'seed', 'world_model')
+    FINAL = {'preset': 'near'}      # the planner options used when none are given: the project's final configuration
+    #                                 (wmplan.aim.PRESETS['near']). None would mean the course baseline.
+    planner = None      # the project's planner, set by __init__ when its options are given. A class attribute, so that an
+    #                     agent made without __init__ (the course's unit tests do that) is the baseline too.
 
     def __init__(self, policy_path, device='cuda', candidates=16, tau=.25, **kwargs):
+        self.planner = None
+        if kwargs.get('preset') == 'baseline':                # the course baseline, asked for by name
+            del kwargs['preset']
+        elif type(self) is GoalPlanningAgent and self.FINAL and not set(kwargs)-set(self.BASELINE_KWARGS):
+            kwargs = dict(self.FINAL, **kwargs)               # no planner option given: the final configuration
+        if type(self) is GoalPlanningAgent and set(kwargs)-set(self.BASELINE_KWARGS):
+            kwargs.pop('seed', None)                          # (the planner's sampler is seeded per episode, in reset)
+            self.planner = _aim_planner()(policy_path, kwargs.pop('world_model', None), device, candidates, tau, **kwargs)
+            self.index = 0
+            return
         super().__init__(policy_path, device, **kwargs)
         self.candidates, self.tau = candidates, tau
         self.goals = None
 
     def reset(self, goal_frames=None, init_frame=None, seed=None):
+        if self.planner is not None:
+            if goal_frames is None or init_frame is None:
+                raise ValueError('goal_frames and init_frame are required')
+            self.planner.reset_slot(0, goal_frames, init_frame, 0 if seed is None else seed)
+            self.index = 0
+            return
         if goal_frames is not None and init_frame is None:
             raise ValueError('init_frame is required with goal_frames')
         super().reset(seed)
@@ -117,6 +164,12 @@ class GoalPlanningAgent(LatentPolicyAgent):
 
     @torch.no_grad()
     def step(self, frame):
+        if self.planner is not None:
+            if 0 not in self.planner.slots:
+                raise RuntimeError('Call agent.reset(goal_frames, init_frame) before step().')
+            block = self.planner.step([0], np.asarray(frame)[None])[0]
+            self.index = self.planner.slots[0].index
+            return block
         if self.goals is None:
             raise RuntimeError('Call agent.reset(goal_frames, init_frame) before step().')
         z = self._encode(frame[None])[0]
